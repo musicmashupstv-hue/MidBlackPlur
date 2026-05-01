@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Proxy Parser</title>
+
+  <style>
+    :root{
+      --bg:#0b0b0b;
+      --panel:rgba(255,255,255,0.04);
+      --accent:#00d084;
+      --warn:#ffb86b;
+      --err:#ff6b6b;
+      --muted:rgba(255,255,255,0.6);
+      --glass: rgba(255,255,255,0.03);
+      --radius:10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono", "Courier New", monospace;
+    }
+
+    html,body{height:100%;margin:0;background:var(--bg);color:#fff;font-family:Inter,system-ui,Segoe UI,Roboto,Arial,sans-serif}
+    /* Top-right overlay */
+    #statusOverlay{
+      position:fixed;
+      top:12px;
+      right:12px;
+      background:linear-gradient(180deg, rgba(0,0,0,0.55), rgba(255,255,255,0.02));
+      border:1px solid rgba(255,255,255,0.04);
+      padding:10px 14px;
+      border-radius:12px;
+      min-width:240px;
+      max-width:520px;
+      box-shadow:0 6px 24px rgba(0,0,0,0.6);
+      z-index:99999;
+      backdrop-filter: blur(6px) saturate(120%);
+    }
+    #statusOverlay .row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+    #mediaTitle{font-weight:600;font-size:14px;color:#fff;line-height:1.1;word-break:break-word}
+    #mediaSubtitle{font-size:12px;color:var(--muted);margin-top:6px}
+    .badges{display:flex;gap:8px;align-items:center}
+    .badge{
+      display:inline-flex;
+      align-items:center;
+      gap:8px;
+      padding:6px 8px;
+      border-radius:999px;
+      font-size:12px;
+      font-weight:600;
+    }
+    .badge .dot{width:8px;height:8px;border-radius:50%}
+    .badge.proxy{background:rgba(0,0,0,0.35);color:var(--accent);border:1px solid rgba(0,208,132,0.08)}
+    .badge.host{background:rgba(255,255,255,0.02);color:var(--muted);border:1px solid rgba(255,255,255,0.03)}
+    .dot.ok{background:var(--accent)}
+    .dot.warn{background:var(--warn)}
+    .dot.err{background:var(--err)}
+
+    /* Small debug panel bottom-left (collapsible) */
+    #debugPanel{
+      position:fixed;
+      left:12px;
+      bottom:12px;
+      background:var(--panel);
+      border-radius:10px;
+      padding:10px;
+      max-width:520px;
+      font-size:12px;
+      color:var(--muted);
+      z-index:99998;
+      box-shadow:0 6px 24px rgba(0,0,0,0.6);
+    }
+    #debugPanel pre{margin:0;font-family:var(--mono);font-size:11px;color:var(--muted);max-height:260px;overflow:auto}
+    #debugPanel .title{font-weight:600;color:#fff;margin-bottom:6px;font-size:13px}
+    #debugPanel .controls{display:flex;gap:8px;margin-bottom:8px}
+    button.small{
+      background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--muted);padding:6px 8px;border-radius:8px;font-size:12px;cursor:pointer
+    }
+    button.small:hover{border-color:rgba(255,255,255,0.12);color:#fff}
+
+    /* Minimal center message for headless mode */
+    #centerMsg{
+      position:fixed;
+      left:50%;
+      top:50%;
+      transform:translate(-50%,-50%);
+      color:var(--muted);
+      font-size:13px;
+      text-align:center;
+      max-width:80%;
+    }
+  </style>
+</head>
+<body>
+  <!-- Top-right status overlay -->
+  <div id="statusOverlay" aria-live="polite" role="status">
+    <div class="row">
+      <div id="mediaTitle">Proxy Parser</div>
+      <div class="badges">
+        <div class="badge proxy" title="All remote requests go through the backend proxy">
+          <span class="dot ok" id="proxyDot"></span>
+          <span style="font-size:12px">Proxy Activated</span>
+        </div>
+        <div class="badge host" id="hostBadge" title="Detected hosting environment">Hosted: Unknown</div>
+      </div>
+    </div>
+    <div id="mediaSubtitle">Awaiting instructions from parent or injected context</div>
+  </div>
+
+  <!-- Optional debug panel -->
+  <div id="debugPanel" aria-hidden="false">
+    <div class="title">Parser Debug</div>
+    <div class="controls">
+      <button class="small" id="btnShowLast">Show last logs</button>
+      <button class="small" id="btnClear">Clear</button>
+    </div>
+    <pre id="debugLog">no logs yet</pre>
+  </div>
+
+  <div id="centerMsg">This page runs as a headless proxy parser. It expects the host application to provide the target resource via an injected global or postMessage. No query parameters required.</div>
+
+<script>
+/*
+  Proxy Parser (no src query param required)
+  - Detects hosting environment (CodePen, Cloudflare, Vercel) and displays it
+  - Accepts initialization via:
+      1) injected globals: window.__PARSER_INIT = { src, accessToken, refreshToken, title }
+      2) parent postMessage: send { action: 'init', src, accessToken, refreshToken, title }
+      3) parent postMessage request: this page will request source by posting { action: 'requestSource' }
+  - Uses backend endpoints for CORS bypass and token refresh:
+      PROXY_ENDPOINT (POST { url, method, headers }) -> proxied response
+      REFRESH_ENDPOINT (POST { refreshToken }) -> { accessToken, refreshToken? }
+  - Posts results back to parent via postMessage: { status: 'ok', data } or { status: 'error', message }
+  - No UI for entering URLs; headless by design
+*/
+
+const PROXY_ENDPOINT = "/proxy";
+const REFRESH_ENDPOINT = "/refresh-token";
+
+/* Auth context */
+const authContext = {
+  accessToken: null,
+  refreshToken: null,
+  lastRefreshedAt: null
+};
+
+/* UI elements */
+const mediaTitleEl = document.getElementById("mediaTitle");
+const mediaSubtitleEl = document.getElementById("mediaSubtitle");
+const hostBadgeEl = document.getElementById("hostBadge");
+const proxyDotEl = document.getElementById("proxyDot");
+const debugLogEl = document.getElementById("debugLog");
+
+/* Debug logging */
+function logDebug(...args){
+  try {
+    const ts = new Date().toISOString();
+    const line = `[${ts}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`;
+    debugLogEl.textContent = (debugLogEl.textContent === 'no logs yet' ? '' : debugLogEl.textContent + '\n') + line;
+    console.debug(...args);
+  } catch(e){}
+}
+
+/* Status UI */
+function setStatus(text, level = 'ok'){
+  mediaSubtitleEl.textContent = text;
+  proxyDotEl.className = 'dot ' + (level === 'ok' ? 'ok' : level === 'warn' ? 'warn' : 'err');
+}
+
+/* Detect hosting environment */
+function detectHosting(){
+  const host = window.location.hostname || '';
+  const hostLower = host.toLowerCase();
+  const providers = [];
+
+  // CodePen
+  if (hostLower.includes('codepen.io') || hostLower.includes('cdpn')) providers.push('CodePen');
+
+  // Vercel (vercel.app, vercel.com, *.vercel.app)
+  if (hostLower.endsWith('.vercel.app') || hostLower.includes('vercel.app') || hostLower.includes('vercel.com')) providers.push('Vercel');
+
+  // Cloudflare Pages / Workers
+  if (hostLower.endsWith('.pages.dev') || hostLower.endsWith('.workers.dev') || hostLower.includes('cloudflare')) providers.push('Cloudflare');
+
+  // Common hosting indicators in environment
+  if (window.location.href.includes('codepen.io')) {
+    if (!providers.includes('CodePen')) providers.push('CodePen');
+  }
+
+  // If embedded inside CodePen editor, parent may be codepen
+  try {
+    if (window.parent && window.parent.location && typeof window.parent.location.hostname === 'string') {
+      const p = String(window.parent.location.hostname).toLowerCase();
+      if (p.includes('codepen')) {
+        if (!providers.includes('CodePen')) providers.push('CodePen');
+      }
+    }
+  } catch(e){ /* cross-origin parent access may fail */ }
+
+  if (providers.length === 0) return 'Unknown';
+  return providers.join(' + ');
+}
+
+/* Initialize host badge */
+hostBadgeEl.textContent = 'Hosted: ' + detectHosting();
+
+/* Accept init via injected global */
+function tryInjectedInit(){
+  try {
+    const init = window.__PARSER_INIT;
+    if (init && typeof init === 'object') {
+      logDebug('Found injected init', init);
+      if (init.accessToken) authContext.accessToken = init.accessToken;
+      if (init.refreshToken) authContext.refreshToken = init.refreshToken;
+      if (init.title) mediaTitleEl.textContent = init.title;
+      if (init.src) {
+        mediaSubtitleEl.textContent = init.src;
+        runParse(init.src, init.title).catch(e => {
+          logDebug('runParse error', e);
+          sendError(String(e));
+        });
+        return true;
+      }
+    }
+  } catch(e){ logDebug('tryInjectedInit error', e); }
+  return false;
+}
+
+/* Listen for parent messages */
+window.addEventListener('message', (ev) => {
+  try {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+
+    // init message
+    if (msg.action === 'init') {
+      logDebug('Received init from parent', msg);
+      if (msg.accessToken) authContext.accessToken = msg.accessToken;
+      if (msg.refreshToken) authContext.refreshToken = msg.refreshToken;
+      if (msg.title) mediaTitleEl.textContent = msg.title;
+      if (msg.src) {
+        mediaSubtitleEl.textContent = msg.src;
+        runParse(msg.src, msg.title).catch(e => {
+          logDebug('runParse error', e);
+          sendError(String(e));
+        });
+      } else {
+        setStatus('Init received, no src provided', 'warn');
+      }
+      return;
+    }
+
+    // direct parse request
+    if (msg.action === 'parse' && msg.src) {
+      logDebug('Received parse request', msg.src);
+      if (msg.accessToken) authContext.accessToken = msg.accessToken;
+      if (msg.refreshToken) authContext.refreshToken = msg.refreshToken;
+      mediaTitleEl.textContent = msg.title || mediaTitleEl.textContent;
+      mediaSubtitleEl.textContent = msg.src;
+      runParse(msg.src, msg.title).catch(e => {
+        logDebug('runParse error', e);
+        sendError(String(e));
+      });
+      return;
+    }
+
+    // parent asking for this page to request source (respond to requestSource)
+    if (msg.action === 'requestSourceResponse' && msg.src) {
+      logDebug('Received requestSourceResponse', msg.src);
+      if (msg.accessToken) authContext.accessToken = msg.accessToken;
+      if (msg.refreshToken) authContext.refreshToken = msg.refreshToken;
+      mediaTitleEl.textContent = msg.title || mediaTitleEl.textContent;
+      mediaSubtitleEl.textContent = msg.src;
+      runParse(msg.src, msg.title).catch(e => {
+        logDebug('runParse error', e);
+        sendError(String(e));
+      });
+      return;
+    }
+
+  } catch(e){ logDebug('message handler error', e); }
+});
+
+/* If no injected init, proactively ask parent for source (useful when embedded) */
+function requestSourceFromParent(){
+  try {
+    logDebug('Posting requestSource to parent');
+    window.parent.postMessage({ action: 'requestSource' }, '*');
+    setStatus('Requested source from parent', 'warn');
+  } catch(e){
+    logDebug('requestSourceFromParent error', e);
+    setStatus('Unable to request parent', 'err');
+  }
+}
+
+/* Send results back to parent */
+function sendResult(data){
+  try {
+    window.parent.postMessage({ status: 'ok', data }, '*');
+    logDebug('Posted result to parent', data);
+  } catch(e){
+    logDebug('postMessage failed', e);
+  }
+}
+
+function sendError(message){
+  try {
+    window.parent.postMessage({ status: 'error', message }, '*');
+    logDebug('Posted error to parent', message);
+  } catch(e){
+    logDebug('postMessage failed', e);
+  }
+}
+
+/* Proxy fetch wrapper with auth + refresh */
+async function proxyFetch(targetUrl, options = {}){
+  const body = {
+    url: targetUrl,
+    method: options.method || 'GET',
+    headers: Object.assign({}, options.headers || {})
+  };
+
+  if (authContext.accessToken) {
+    body.headers['Authorization'] = `Bearer ${authContext.accessToken}`;
+  }
+
+  logDebug('proxyFetch', body);
+
+  let res = await fetch(PROXY_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    logDebug('Proxy returned 401/403, attempting refresh');
+    setStatus('Refreshing token', 'warn');
+    const refreshed = await refreshAuth();
+    if (refreshed) {
+      if (authContext.accessToken) body.headers['Authorization'] = `Bearer ${authContext.accessToken}`;
+      res = await fetch(PROXY_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    } else {
+      logDebug('Refresh failed');
+      setStatus('Auth failed', 'err');
+      return res;
+    }
+  }
+
+  return res;
+}
+
+/* Refresh auth by calling backend refresh endpoint */
+async function refreshAuth(){
+  try {
+    const payload = { refreshToken: authContext.refreshToken };
+    const res = await fetch(REFRESH_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+      logDebug('refreshAuth: non-ok response', res.status);
+      return false;
+    }
+
+    const data = await res.json();
+    if (data.accessToken) {
+      authContext.accessToken = data.accessToken;
+      if (data.refreshToken) authContext.refreshToken = data.refreshToken;
+      authContext.lastRefreshedAt = Date.now();
+      logDebug('refreshAuth success', { hasAccessToken: !!data.accessToken });
+      setStatus('Proxy authenticated', 'ok');
+      return true;
+    }
+
+    logDebug('refreshAuth: no accessToken in response', data);
+    return false;
+  } catch (e) {
+    logDebug('refreshAuth error', e);
+    return false;
+  }
+}
+
+/* Type detection using proxyFetch */
+async function detectType(url){
+  const lower = url.toLowerCase();
+  if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) return 'm3u';
+  if (lower.endsWith('.mpd')) return 'dash';
+  if (lower.endsWith('.mp4') || lower.endsWith('.ts') || lower.endsWith('.mpeg') || lower.endsWith('.mkv') || lower.endsWith('.webm')) return 'file';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.includes('embed') || lower.includes('iframe')) return 'iframe';
+
+  try {
+    setStatus('Probing resource', 'warn');
+    const res = await proxyFetch(url);
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const text = await res.clone().text().catch(()=>'');
+
+    logDebug('detectType headers', contentType);
+
+    if (contentType.includes('html')) return 'html';
+    if (contentType.includes('mpegurl') || contentType.includes('application/vnd.apple.mpegurl')) return 'hls';
+    if (contentType.includes('dash') || contentType.includes('application/dash+xml')) return 'dash';
+    if (contentType.includes('video')) return 'file';
+    if (contentType.includes('json')) return 'json';
+
+    if (text.startsWith('#EXTM3U')) return 'm3u';
+    if (text.trim().startsWith('<MPD')) return 'dash';
+    if (text.trim().startsWith('{') || text.trim().startsWith('[')) return 'json';
+
+  } catch (e){
+    logDebug('detectType error', e);
+  }
+
+  return 'unknown';
+}
+
+/* Parsers */
+async function parseM3U(url){
+  setStatus('Parsing M3U', 'ok');
+  const text = await proxyFetch(url).then(r => r.text());
+  const lines = text.split(/\r?\n/);
+  const entries = [];
+  let lastMeta = null;
+
+  for (let line of lines){
+    line = line.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXTINF')){
+      const meta = {};
+      const commaIndex = line.indexOf(',');
+      if (commaIndex !== -1) {
+        meta.title = line.slice(commaIndex + 1).trim();
+      } else {
+        meta.title = 'Unknown';
+      }
+      lastMeta = meta;
+    } else if (line.startsWith('#')) {
+      // ignore other tags
+    } else if (/^https?:\/\//i.test(line) || line.startsWith('rtmp') || line.startsWith('udp://') || line.startsWith('rtsp://')) {
+      const entry = {
+        url: line,
+        title: lastMeta && lastMeta.title ? lastMeta.title : line,
+        rawMeta: lastMeta || null
+      };
+      entries.push(entry);
+      lastMeta = null;
+    }
+  }
+
+  return { type: 'm3u', url, entries };
+}
+
+async function parseJSON(url){
+  setStatus('Parsing JSON', 'ok');
+  const json = await proxyFetch(url).then(r => r.json());
+  const found = [];
+  const jsonStr = JSON.stringify(json);
+  const matches = jsonStr.match(/https?:\/\/[^"'\s,}]+/g) || [];
+  for (const m of matches) {
+    if (!found.includes(m)) found.push(m);
+  }
+  return { type: 'json', url, data: json, extracted: found };
+}
+
+async function parseHTML(url){
+  setStatus('Parsing HTML', 'ok');
+  const html = await proxyFetch(url).then(r => r.text());
+  const extracted = [];
+
+  const attrRegex = /(?:src|href)=["']([^"']+)["']/ig;
+  let m;
+  while ((m = attrRegex.exec(html)) !== null){
+    try {
+      const resolved = new URL(m[1], url).href;
+      extracted.push(resolved);
+    } catch(e){}
+  }
+
+  const scriptRegex = /<script[^>]*>([\s\S]*?)<\/script>/ig;
+  while ((m = scriptRegex.exec(html)) !== null){
+    const txt = m[1];
+    const urls = txt.match(/https?:\/\/[^"'\s)]+/g) || [];
+    for (const u of urls) {
+      try {
+        const resolved = new URL(u, url).href;
+        if (!extracted.includes(resolved)) extracted.push(resolved);
+      } catch(e){}
+    }
+  }
+
+  const metaRefresh = html.match(/<meta[^>]*http-equiv=["']refresh["'][^>]*content=["']\d+;\s*url=([^"']+)["']/i);
+  if (metaRefresh && metaRefresh[1]) {
+    try { extracted.push(new URL(metaRefresh[1], url).href); } catch(e){}
+  }
+
+  return { type: 'html', url, extracted };
+}
+
+/* Main orchestration */
+async function runParse(src, friendlyTitle){
+  try {
+    if (!src) {
+      setStatus('No source provided', 'err');
+      mediaTitleEl.textContent = 'No source';
+      sendError('No source provided to parser');
+      return;
+    }
+
+    if (friendlyTitle) mediaTitleEl.textContent = friendlyTitle;
+    mediaSubtitleEl.textContent = src;
+    setStatus('Starting parse', 'warn');
+    logDebug('Starting parse for', src);
+
+    const type = await detectType(src);
+    logDebug('Detected type', type);
+    mediaTitleEl.textContent = friendlyTitle || `Detected: ${type.toUpperCase()}`;
+
+    let result;
+    switch (type){
+      case 'm3u':
+        result = await parseM3U(src);
+        break;
+      case 'dash':
+        result = { type: 'dash', url: src };
+        break;
+      case 'hls':
+        result = { type: 'hls', url: src };
+        break;
+      case 'file':
+        result = { type: 'file', url: src };
+        break;
+      case 'json':
+        result = await parseJSON(src);
+        break;
+      case 'html':
+        result = await parseHTML(src);
+        break;
+      default:
+        setStatus('Probing unknown resource', 'warn');
+        try {
+          const res = await proxyFetch(src);
+          const ct = res.headers.get('content-type') || '';
+          const snippet = await res.text().then(t => t.slice(0, 2000)).catch(()=>'');
+          result = { type: 'unknown', url: src, contentType: ct, snippet };
+        } catch (e) {
+          result = { type: 'error', url: src, message: String(e) };
+        }
+    }
+
+    result.parsedAt = new Date().toISOString();
+    result.proxy = { activated: true, endpoint: PROXY_ENDPOINT };
+    result.auth = { hasAccessToken: !!authContext.accessToken, lastRefreshedAt: authContext.lastRefreshedAt };
+
+    setStatus('Parse complete', 'ok');
+    mediaTitleEl.textContent = friendlyTitle || (result.type ? result.type.toUpperCase() : 'Parsed');
+    mediaSubtitleEl.textContent = src;
+
+    sendResult(result);
+    logDebug('Parse finished', result);
+  } catch (err) {
+    logDebug('runParse error', err);
+    setStatus('Error', 'err');
+    sendError(String(err));
+  }
+}
+
+/* Debug panel controls */
+document.getElementById('btnShowLast').addEventListener('click', ()=>{
+  const text = debugLogEl.textContent || 'no logs';
+  alert(text.slice(0, 20000));
+});
+document.getElementById('btnClear').addEventListener('click', ()=>{
+  debugLogEl.textContent = 'no logs yet';
+});
+
+/* Boot sequence:
+   1) Try injected init
+   2) If not present, ask parent for source
+   3) Wait for parent response for a short window
+*/
+(async function boot(){
+  setStatus('Initializing', 'warn');
+  logDebug('Booting parser');
+
+  const injected = tryInjectedInit();
+  if (injected) return;
+
+  // If embedded in an iframe, request source from parent
+  if (window !== window.parent) {
+    requestSourceFromParent();
+
+    // wait up to 6s for parent to respond with requestSourceResponse or init
+    const waitFor = 6000;
+    const start = Date.now();
+    while (Date.now() - start < waitFor) {
+      // if parse started (mediaSubtitle changed from default), break
+      if (mediaSubtitleEl.textContent && mediaSubtitleEl.textContent !== 'Awaiting instructions from parent or injected context') {
+        logDebug('Parent provided source during wait');
+        return;
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    setStatus('No source from parent', 'warn');
+    logDebug('No source received from parent within timeout');
+    // remain idle until parent sends init/parse
+    return;
+  }
+
+  // Not embedded and no injected init: remain idle and show instructions
+  setStatus('Idle - waiting for injected init or parent message', 'warn');
+  logDebug('Not embedded and no injected init found; idle');
+})();
+
+</script>
+</body>
+</html>
